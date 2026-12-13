@@ -1,0 +1,100 @@
+name: Build DouX
+
+# Builds the DouX TikTok tweak (AyQWERTY/DouX) for sideloading, and optionally injects it into a TikTok IPA.
+# The dylib uses Theos's internal hook generator, so it needs no CydiaSubstrate or ElleKit inside the app.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of AyQWERTY/DouX to build
+        default: main
+        required: true
+      tiktok_ipa_url:
+        description: Optional direct download link to a DECRYPTED TikTok IPA. Leave empty to build only the tweak.
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build DouX
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out DouX
+        uses: actions/checkout@v4
+        with:
+          repository: AyQWERTY/DouX
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+
+      - name: Install Theos
+        run: |
+          brew install ldid xz make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/sdk.tar.xz" https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+          tar -xf "$RUNNER_TEMP/sdk.tar.xz" -C "$HOME/theos/sdks"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build the tweak
+        run: |
+          set -euo pipefail
+          make --version | head -n 1
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS="arm64 arm64e" LOGOS_DEFAULT_GENERATOR=internal
+          mkdir -p out
+          cp packages/*.deb out/
+          dylib=$(find .theos/obj -name 'DouX.dylib' -not -path '*/arm64*/*' | head -n 1)
+          [ -n "$dylib" ] || dylib=$(find .theos -name 'DouX.dylib' | head -n 1)
+          cp "$dylib" out/DouX.dylib
+          version=$(grep -i '^Version:' control | awk '{print $2}' | tr -d '\r')
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          {
+            echo "### DouX $version"
+            echo '```'
+            lipo -info out/DouX.dylib
+            otool -L out/DouX.dylib
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if otool -L out/DouX.dylib | grep -qi substrate; then
+            echo "::warning::The dylib links CydiaSubstrate, so the app it is injected into must carry CydiaSubstrate or ElleKit."
+          fi
+
+      - name: Inject into TikTok
+        if: inputs.tiktok_ipa_url != ''
+        env:
+          IPA_URL: ${{ inputs.tiktok_ipa_url }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$IPA_URL"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/tiktok.ipa" "$IPA_URL"
+          work="$RUNNER_TEMP/ipa"
+          mkdir -p "$work"
+          unzip -q "$RUNNER_TEMP/tiktok.ipa" -d "$work"
+          app=$(find "$work/Payload" -maxdepth 1 -name '*.app' | head -n 1)
+          [ -n "$app" ] || { echo "::error::No app found in the IPA."; exit 1; }
+          exe=$(plutil -extract CFBundleExecutable raw "$app/Info.plist")
+          if otool -l "$app/$exe" | grep -q 'cryptid 1'; then
+            echo "::error::This TikTok IPA is still encrypted. It must be a decrypted IPA."
+            exit 1
+          fi
+          git clone --depth 1 https://github.com/Tyilo/insert_dylib.git "$RUNNER_TEMP/insert_dylib"
+          xcrun clang -O2 "$RUNNER_TEMP/insert_dylib/insert_dylib/main.c" -o "$RUNNER_TEMP/insert-dylib"
+          mkdir -p "$app/Frameworks"
+          cp out/DouX.dylib "$app/Frameworks/DouX.dylib"
+          "$RUNNER_TEMP/insert-dylib" --inplace --weak --all-yes @executable_path/Frameworks/DouX.dylib "$app/$exe"
+          tiktok=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
+          (cd "$work" && zip -qry -X "$GITHUB_WORKSPACE/out/TikTok-$tiktok-DouX-$VERSION.ipa" Payload)
+          echo "Injected DouX $VERSION into TikTok $tiktok." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DouX-${{ env.VERSION }}
+          path: out/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
